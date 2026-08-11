@@ -1,6 +1,8 @@
 package goetty
 
 import (
+	"errors"
+	"net"
 	"os"
 	"sync"
 	"testing"
@@ -76,6 +78,143 @@ func TestStop(t *testing.T) {
 			assert.Equal(t, 0, c)
 		})
 	}
+}
+
+func TestStopWaitsForAdmittedHandlerBeforeItStarts(t *testing.T) {
+	defer leaktest.AfterTest(t)()
+
+	app, err := NewApplicationWithListeners(nil, nil)
+	assert.NoError(t, err)
+	s := app.(*server)
+	assert.NoError(t, s.Start())
+
+	serverConn, clientConn := net.Pipe()
+	defer clientConn.Close()
+	rs := NewIOSession(
+		WithSessionConn(s.nextID(), serverConn),
+		WithSessionCodec(simple.NewStringCodec()))
+	assert.True(t, s.addSession(rs))
+
+	stopped := make(chan error, 1)
+	go func() {
+		stopped <- s.Stop()
+	}()
+	assert.Eventually(t, func() bool { return !s.isStarted() }, time.Second, time.Millisecond)
+	select {
+	case err := <-stopped:
+		assert.Failf(t, "Stop returned before the admitted handler started", "error: %v", err)
+	default:
+	}
+
+	go s.handleSession(rs, func(IOSession) error { return nil })
+	assert.NoError(t, <-stopped)
+}
+
+func TestStopClosesIdleAcceptedSession(t *testing.T) {
+	defer leaktest.AfterTest(t)()
+
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	assert.NoError(t, err)
+	aware := &recordingSessionAware{
+		created: make(chan uint64, 2),
+		closed:  make(chan uint64, 2),
+	}
+	app, err := NewApplicationWithListeners(
+		[]net.Listener{listener},
+		nil,
+		WithAppSessionAware(aware),
+		WithAppSessionOptions(WithSessionCodec(simple.NewStringCodec())))
+	assert.NoError(t, err)
+	assert.NoError(t, app.Start())
+
+	conn, err := net.Dial("tcp4", listener.Addr().String())
+	assert.NoError(t, err)
+	defer conn.Close()
+	createdID := <-aware.created
+
+	assert.NoError(t, app.Stop())
+	assert.Equal(t, createdID, <-aware.closed)
+	select {
+	case id := <-aware.closed:
+		assert.Failf(t, "session closed more than once", "session ID: %d", id)
+	default:
+	}
+}
+
+func TestStopContinuesCleanupAfterListenerCloseError(t *testing.T) {
+	defer leaktest.AfterTest(t)()
+
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	assert.NoError(t, err)
+	closeErr := errors.New("close listener failed")
+	errorListener := &closeErrorListener{Listener: listener, err: closeErr}
+	handlerStarted := make(chan struct{})
+	releaseHandler := make(chan struct{})
+	aware := &recordingSessionAware{
+		created: make(chan uint64, 1),
+		closed:  make(chan uint64, 1),
+	}
+	app, err := NewApplicationWithListeners(
+		[]net.Listener{errorListener},
+		nil,
+		WithAppSessionAware(aware),
+		WithAppHandleSessionFunc(func(IOSession) error {
+			close(handlerStarted)
+			<-releaseHandler
+			return nil
+		}),
+		WithAppSessionOptions(WithSessionCodec(simple.NewStringCodec())))
+	assert.NoError(t, err)
+	assert.NoError(t, app.Start())
+
+	conn, err := net.Dial("tcp4", listener.Addr().String())
+	assert.NoError(t, err)
+	defer conn.Close()
+	createdID := <-aware.created
+	<-handlerStarted
+
+	stopped := make(chan error, 1)
+	go func() {
+		stopped <- app.Stop()
+	}()
+	readDone := make(chan error, 1)
+	go func() {
+		_, err := conn.Read(make([]byte, 1))
+		readDone <- err
+	}()
+	assert.Error(t, <-readDone)
+	select {
+	case err := <-stopped:
+		assert.Failf(t, "Stop returned before the handler finished", "error: %v", err)
+	default:
+	}
+
+	close(releaseHandler)
+	assert.ErrorIs(t, <-stopped, closeErr)
+	assert.Equal(t, createdID, <-aware.closed)
+}
+
+type recordingSessionAware struct {
+	created chan uint64
+	closed  chan uint64
+}
+
+func (a *recordingSessionAware) Created(rs IOSession) {
+	a.created <- rs.ID()
+}
+
+func (a *recordingSessionAware) Closed(rs IOSession) {
+	a.closed <- rs.ID()
+}
+
+type closeErrorListener struct {
+	net.Listener
+	err error
+}
+
+func (l *closeErrorListener) Close() error {
+	_ = l.Listener.Close()
+	return l.err
 }
 
 func TestStartWithTLS(t *testing.T) {

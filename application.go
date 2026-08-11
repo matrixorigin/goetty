@@ -127,7 +127,8 @@ type sessionMap struct {
 type server struct {
 	logger     *zap.Logger
 	listeners  []net.Listener
-	wg         sync.WaitGroup
+	acceptWG   sync.WaitGroup
+	handlerWG  sync.WaitGroup
 	sessions   map[uint64]*sessionMap
 	handleFunc func(IOSession, any, uint64) error
 
@@ -252,26 +253,31 @@ func (s *server) Stop() error {
 			errors = append(errors, err)
 		}
 	}
-	if len(errors) > 0 {
-		return errors[0]
-	}
-
 	s.logger.Debug("application listener closed")
-	s.wg.Wait()
+	s.acceptWG.Wait()
 
-	// now no new connection will added, close all active sessions
+	// No new handler can be admitted after the accept loops stop. Disconnect
+	// every current session to release handlers blocked in Read, but leave final
+	// session removal and Close to the owning handler goroutine.
 	for _, m := range s.sessions {
-		m.Lock()
-		for k, rs := range m.sessions {
-			delete(m.sessions, k)
+		m.RLock()
+		current := make([]IOSession, 0, len(m.sessions))
+		for _, rs := range m.sessions {
+			current = append(current, rs)
+		}
+		m.RUnlock()
+		for _, rs := range current {
 			if err := rs.Disconnect(); err != nil {
 				s.logger.Error("session closed failed",
 					zap.Error(err))
 			}
 		}
-		m.Unlock()
 	}
+	s.handlerWG.Wait()
 	s.logger.Debug("application stopped")
+	if len(errors) > 0 {
+		return errors[0]
+	}
 	return nil
 }
 
@@ -302,7 +308,7 @@ func (s *server) doStart() {
 	}()
 
 	listenFunc := func(listener net.Listener) {
-		defer s.wg.Done()
+		defer s.acceptWG.Done()
 
 		var tempDelay time.Duration
 		for {
@@ -345,24 +351,26 @@ func (s *server) doStart() {
 			if handle == nil {
 				handle = s.doConnection
 			}
-			go func() {
-				defer func() {
-					if s.deleteSession(rs) {
-						if err := rs.Close(); err != nil {
-							s.logger.Error("close session failed", zap.Error(err))
-						}
-					}
-				}()
-				if err := handle(rs); err != nil {
-					s.logger.Error("handle session failed", zap.Error(err))
-				}
-			}()
+			go s.handleSession(rs, handle)
 		}
 	}
 
 	for _, listener := range s.listeners {
-		s.wg.Add(1)
+		s.acceptWG.Add(1)
 		go listenFunc(listener)
+	}
+}
+
+func (s *server) handleSession(rs IOSession, handle func(IOSession) error) {
+	defer s.handlerWG.Done()
+	defer func() {
+		s.deleteSession(rs)
+		if err := rs.Close(); err != nil {
+			s.logger.Error("close session failed", zap.Error(err))
+		}
+	}()
+	if err := handle(rs); err != nil {
+		s.logger.Error("handle session failed", zap.Error(err))
 	}
 }
 
@@ -410,22 +418,15 @@ func (s *server) addSession(session IOSession) bool {
 	m.Lock()
 	m.sessions[session.ID()] = session
 	m.Unlock()
+	s.handlerWG.Add(1)
 	return true
 }
 
-func (s *server) deleteSession(session IOSession) bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	if !s.mu.running {
-		return false
-	}
-
+func (s *server) deleteSession(session IOSession) {
 	m := s.sessions[session.ID()%s.options.sessionBucketSize]
 	m.Lock()
 	delete(m.sessions, session.ID())
 	m.Unlock()
-	return true
 }
 
 func (s *server) nextID() uint64 {
