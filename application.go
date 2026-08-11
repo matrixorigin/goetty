@@ -113,8 +113,16 @@ func WithAppTLSFromCertAndKey(
 type NetApplication interface {
 	// Start start the transport server
 	Start() error
-	// Stop stop the transport server
+	// Stop stops accepting connections and disconnects all admitted sessions.
+	// It is safe to call Stop from a session handler. Stop does not wait for
+	// session handlers to return; use StopAndWait from an external owner when
+	// handler completion is required.
 	Stop() error
+	// StopAndWait stops the transport server and waits for every admitted
+	// session handler to finish its final session cleanup. StopAndWait must not
+	// be called synchronously from a session handler or IOSessionAware callback,
+	// because application-owned callbacks cannot wait for their own completion.
+	StopAndWait() error
 	// GetSession get session
 	GetSession(uint64) (IOSession, error)
 }
@@ -127,13 +135,17 @@ type sessionMap struct {
 type server struct {
 	logger     *zap.Logger
 	listeners  []net.Listener
-	wg         sync.WaitGroup
+	acceptWG   sync.WaitGroup
+	handlerWG  sync.WaitGroup
 	sessions   map[uint64]*sessionMap
 	handleFunc func(IOSession, any, uint64) error
 
 	mu struct {
 		sync.RWMutex
-		running bool
+		running      bool
+		stopDone     chan struct{}
+		handlersDone chan struct{}
+		stopErr      error
 	}
 
 	atomic struct {
@@ -230,6 +242,9 @@ func (s *server) Start() error {
 	if s.mu.running {
 		return nil
 	}
+	if s.mu.stopDone != nil {
+		return errors.New("application cannot be restarted after Stop")
+	}
 
 	s.mu.running = true
 	s.doStart()
@@ -240,10 +255,17 @@ func (s *server) Start() error {
 func (s *server) Stop() error {
 	s.mu.Lock()
 	if !s.mu.running {
+		done := s.mu.stopDone
 		s.mu.Unlock()
-		return nil
+		if done == nil {
+			return nil
+		}
+		<-done
+		return s.stopError()
 	}
 	s.mu.running = false
+	s.mu.stopDone = make(chan struct{})
+	s.mu.handlersDone = make(chan struct{})
 	s.mu.Unlock()
 
 	var errors []error
@@ -252,27 +274,61 @@ func (s *server) Stop() error {
 			errors = append(errors, err)
 		}
 	}
-	if len(errors) > 0 {
-		return errors[0]
-	}
-
 	s.logger.Debug("application listener closed")
-	s.wg.Wait()
+	s.acceptWG.Wait()
 
-	// now no new connection will added, close all active sessions
+	// No new handler can be admitted after the accept loops stop. Remove and
+	// disconnect every current session to release handlers blocked in Read.
+	// Final Close remains owned by the handler goroutine.
 	for _, m := range s.sessions {
 		m.Lock()
-		for k, rs := range m.sessions {
-			delete(m.sessions, k)
+		current := make([]IOSession, 0, len(m.sessions))
+		for id, rs := range m.sessions {
+			current = append(current, rs)
+			delete(m.sessions, id)
+		}
+		m.Unlock()
+		for _, rs := range current {
 			if err := rs.Disconnect(); err != nil {
 				s.logger.Error("session closed failed",
 					zap.Error(err))
 			}
 		}
-		m.Unlock()
 	}
+
+	go func() {
+		s.handlerWG.Wait()
+		close(s.mu.handlersDone)
+		s.logger.Debug("application handlers stopped")
+	}()
+
+	var stopErr error
+	if len(errors) > 0 {
+		stopErr = errors[0]
+	}
+	s.mu.Lock()
+	s.mu.stopErr = stopErr
+	close(s.mu.stopDone)
+	s.mu.Unlock()
 	s.logger.Debug("application stopped")
-	return nil
+	return stopErr
+}
+
+func (s *server) StopAndWait() error {
+	err := s.Stop()
+	s.mu.RLock()
+	done := s.mu.handlersDone
+	s.mu.RUnlock()
+	if done != nil {
+		<-done
+	}
+	return err
+}
+
+func (s *server) stopError() error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.mu.stopErr
 }
 
 func (s *server) GetSession(id uint64) (IOSession, error) {
@@ -302,7 +358,7 @@ func (s *server) doStart() {
 	}()
 
 	listenFunc := func(listener net.Listener) {
-		defer s.wg.Done()
+		defer s.acceptWG.Done()
 
 		var tempDelay time.Duration
 		for {
@@ -345,24 +401,26 @@ func (s *server) doStart() {
 			if handle == nil {
 				handle = s.doConnection
 			}
-			go func() {
-				defer func() {
-					if s.deleteSession(rs) {
-						if err := rs.Close(); err != nil {
-							s.logger.Error("close session failed", zap.Error(err))
-						}
-					}
-				}()
-				if err := handle(rs); err != nil {
-					s.logger.Error("handle session failed", zap.Error(err))
-				}
-			}()
+			go s.handleSession(rs, handle)
 		}
 	}
 
 	for _, listener := range s.listeners {
-		s.wg.Add(1)
+		s.acceptWG.Add(1)
 		go listenFunc(listener)
+	}
+}
+
+func (s *server) handleSession(rs IOSession, handle func(IOSession) error) {
+	defer s.handlerWG.Done()
+	defer func() {
+		s.deleteSession(rs)
+		if err := rs.Close(); err != nil {
+			s.logger.Error("close session failed", zap.Error(err))
+		}
+	}()
+	if err := handle(rs); err != nil {
+		s.logger.Error("handle session failed", zap.Error(err))
 	}
 }
 
@@ -410,22 +468,15 @@ func (s *server) addSession(session IOSession) bool {
 	m.Lock()
 	m.sessions[session.ID()] = session
 	m.Unlock()
+	s.handlerWG.Add(1)
 	return true
 }
 
-func (s *server) deleteSession(session IOSession) bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	if !s.mu.running {
-		return false
-	}
-
+func (s *server) deleteSession(session IOSession) {
 	m := s.sessions[session.ID()%s.options.sessionBucketSize]
 	m.Lock()
 	delete(m.sessions, session.ID())
 	m.Unlock()
-	return true
 }
 
 func (s *server) nextID() uint64 {
