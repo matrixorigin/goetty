@@ -38,6 +38,17 @@ func TestStart(t *testing.T) {
 	}
 }
 
+func TestStartAfterStopReturnsError(t *testing.T) {
+	defer leaktest.AfterTest(t)()
+
+	app, err := NewApplicationWithListeners(nil, nil)
+	assert.NoError(t, err)
+	assert.NoError(t, app.Stop())
+	assert.NoError(t, app.Start())
+	assert.NoError(t, app.StopAndWait())
+	assert.EqualError(t, app.Start(), "application cannot be restarted after Stop")
+}
+
 func TestStop(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 
@@ -97,7 +108,7 @@ func TestStopWaitsForAdmittedHandlerBeforeItStarts(t *testing.T) {
 
 	stopped := make(chan error, 1)
 	go func() {
-		stopped <- s.Stop()
+		stopped <- s.StopAndWait()
 	}()
 	assert.Eventually(t, func() bool { return !s.isStarted() }, time.Second, time.Millisecond)
 	select {
@@ -132,7 +143,7 @@ func TestStopClosesIdleAcceptedSession(t *testing.T) {
 	defer conn.Close()
 	createdID := <-aware.created
 
-	assert.NoError(t, app.Stop())
+	assert.NoError(t, app.StopAndWait())
 	assert.Equal(t, createdID, <-aware.closed)
 	select {
 	case id := <-aware.closed:
@@ -175,7 +186,7 @@ func TestStopContinuesCleanupAfterListenerCloseError(t *testing.T) {
 
 	stopped := make(chan error, 1)
 	go func() {
-		stopped <- app.Stop()
+		stopped <- app.StopAndWait()
 	}()
 	readDone := make(chan error, 1)
 	go func() {
@@ -192,6 +203,118 @@ func TestStopContinuesCleanupAfterListenerCloseError(t *testing.T) {
 	close(releaseHandler)
 	assert.ErrorIs(t, <-stopped, closeErr)
 	assert.Equal(t, createdID, <-aware.closed)
+}
+
+func TestStopCanBeCalledFromHandler(t *testing.T) {
+	defer leaktest.AfterTest(t)()
+
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	assert.NoError(t, err)
+	stopReturned := make(chan error, 1)
+	var app NetApplication
+	app, err = NewApplicationWithListeners(
+		[]net.Listener{listener},
+		nil,
+		WithAppHandleSessionFunc(func(IOSession) error {
+			stopReturned <- app.Stop()
+			return nil
+		}),
+		WithAppSessionOptions(WithSessionCodec(simple.NewStringCodec())))
+	assert.NoError(t, err)
+	assert.NoError(t, app.Start())
+
+	conn, err := net.Dial("tcp4", listener.Addr().String())
+	assert.NoError(t, err)
+	defer conn.Close()
+	select {
+	case err := <-stopReturned:
+		assert.NoError(t, err)
+	case <-time.After(time.Second):
+		assert.Fail(t, "Stop did not return to the session handler")
+	}
+	assert.NoError(t, app.StopAndWait())
+}
+
+func TestConcurrentStopWaitsForSameShutdown(t *testing.T) {
+	defer leaktest.AfterTest(t)()
+
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	assert.NoError(t, err)
+	closeErr := errors.New("close listener failed")
+	closeStarted := make(chan struct{})
+	releaseClose := make(chan struct{})
+	listener = &gatedCloseListener{
+		Listener: listener,
+		err:      closeErr,
+		started:  closeStarted,
+		release:  releaseClose,
+	}
+	app, err := NewApplicationWithListeners([]net.Listener{listener}, nil)
+	assert.NoError(t, err)
+	assert.NoError(t, app.Start())
+
+	first := make(chan error, 1)
+	second := make(chan error, 1)
+	go func() { first <- app.Stop() }()
+	<-closeStarted
+	go func() { second <- app.Stop() }()
+	select {
+	case err := <-second:
+		assert.Failf(t, "concurrent Stop returned before shutdown completed", "error: %v", err)
+	default:
+	}
+
+	close(releaseClose)
+	assert.ErrorIs(t, <-first, closeErr)
+	assert.ErrorIs(t, <-second, closeErr)
+	assert.ErrorIs(t, app.StopAndWait(), closeErr)
+}
+
+func TestConcurrentStopAndWaitJoinsSameHandlers(t *testing.T) {
+	defer leaktest.AfterTest(t)()
+
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	assert.NoError(t, err)
+	handlerStarted := make(chan struct{})
+	releaseHandler := make(chan struct{})
+	app, err := NewApplicationWithListeners(
+		[]net.Listener{listener},
+		nil,
+		WithAppHandleSessionFunc(func(IOSession) error {
+			close(handlerStarted)
+			<-releaseHandler
+			return nil
+		}),
+		WithAppSessionOptions(WithSessionCodec(simple.NewStringCodec())))
+	assert.NoError(t, err)
+	assert.NoError(t, app.Start())
+
+	conn, err := net.Dial("tcp4", listener.Addr().String())
+	assert.NoError(t, err)
+	defer conn.Close()
+	<-handlerStarted
+
+	first := make(chan error, 1)
+	second := make(chan error, 1)
+	go func() { first <- app.StopAndWait() }()
+	go func() { second <- app.StopAndWait() }()
+	readDone := make(chan error, 1)
+	go func() {
+		_, err := conn.Read(make([]byte, 1))
+		readDone <- err
+	}()
+	assert.Error(t, <-readDone)
+	for _, stopped := range []chan error{first, second} {
+		select {
+		case err := <-stopped:
+			assert.Failf(t, "StopAndWait returned before the handler finished", "error: %v", err)
+		default:
+		}
+	}
+
+	close(releaseHandler)
+	assert.NoError(t, <-first)
+	assert.NoError(t, <-second)
 }
 
 type recordingSessionAware struct {
@@ -213,6 +336,20 @@ type closeErrorListener struct {
 }
 
 func (l *closeErrorListener) Close() error {
+	_ = l.Listener.Close()
+	return l.err
+}
+
+type gatedCloseListener struct {
+	net.Listener
+	err     error
+	started chan struct{}
+	release chan struct{}
+}
+
+func (l *gatedCloseListener) Close() error {
+	close(l.started)
+	<-l.release
 	_ = l.Listener.Close()
 	return l.err
 }

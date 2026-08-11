@@ -113,8 +113,16 @@ func WithAppTLSFromCertAndKey(
 type NetApplication interface {
 	// Start start the transport server
 	Start() error
-	// Stop stop the transport server
+	// Stop stops accepting connections and disconnects all admitted sessions.
+	// It is safe to call Stop from a session handler. Stop does not wait for
+	// session handlers to return; use StopAndWait from an external owner when
+	// handler completion is required.
 	Stop() error
+	// StopAndWait stops the transport server and waits for every admitted
+	// session handler to finish its final session cleanup. StopAndWait must not
+	// be called synchronously from a session handler or IOSessionAware callback,
+	// because application-owned callbacks cannot wait for their own completion.
+	StopAndWait() error
 	// GetSession get session
 	GetSession(uint64) (IOSession, error)
 }
@@ -134,7 +142,10 @@ type server struct {
 
 	mu struct {
 		sync.RWMutex
-		running bool
+		running      bool
+		stopDone     chan struct{}
+		handlersDone chan struct{}
+		stopErr      error
 	}
 
 	atomic struct {
@@ -231,6 +242,9 @@ func (s *server) Start() error {
 	if s.mu.running {
 		return nil
 	}
+	if s.mu.stopDone != nil {
+		return errors.New("application cannot be restarted after Stop")
+	}
 
 	s.mu.running = true
 	s.doStart()
@@ -241,10 +255,17 @@ func (s *server) Start() error {
 func (s *server) Stop() error {
 	s.mu.Lock()
 	if !s.mu.running {
+		done := s.mu.stopDone
 		s.mu.Unlock()
-		return nil
+		if done == nil {
+			return nil
+		}
+		<-done
+		return s.stopError()
 	}
 	s.mu.running = false
+	s.mu.stopDone = make(chan struct{})
+	s.mu.handlersDone = make(chan struct{})
 	s.mu.Unlock()
 
 	var errors []error
@@ -256,16 +277,17 @@ func (s *server) Stop() error {
 	s.logger.Debug("application listener closed")
 	s.acceptWG.Wait()
 
-	// No new handler can be admitted after the accept loops stop. Disconnect
-	// every current session to release handlers blocked in Read, but leave final
-	// session removal and Close to the owning handler goroutine.
+	// No new handler can be admitted after the accept loops stop. Remove and
+	// disconnect every current session to release handlers blocked in Read.
+	// Final Close remains owned by the handler goroutine.
 	for _, m := range s.sessions {
-		m.RLock()
+		m.Lock()
 		current := make([]IOSession, 0, len(m.sessions))
-		for _, rs := range m.sessions {
+		for id, rs := range m.sessions {
 			current = append(current, rs)
+			delete(m.sessions, id)
 		}
-		m.RUnlock()
+		m.Unlock()
 		for _, rs := range current {
 			if err := rs.Disconnect(); err != nil {
 				s.logger.Error("session closed failed",
@@ -273,12 +295,40 @@ func (s *server) Stop() error {
 			}
 		}
 	}
-	s.handlerWG.Wait()
-	s.logger.Debug("application stopped")
+
+	go func() {
+		s.handlerWG.Wait()
+		close(s.mu.handlersDone)
+		s.logger.Debug("application handlers stopped")
+	}()
+
+	var stopErr error
 	if len(errors) > 0 {
-		return errors[0]
+		stopErr = errors[0]
 	}
-	return nil
+	s.mu.Lock()
+	s.mu.stopErr = stopErr
+	close(s.mu.stopDone)
+	s.mu.Unlock()
+	s.logger.Debug("application stopped")
+	return stopErr
+}
+
+func (s *server) StopAndWait() error {
+	err := s.Stop()
+	s.mu.RLock()
+	done := s.mu.handlersDone
+	s.mu.RUnlock()
+	if done != nil {
+		<-done
+	}
+	return err
+}
+
+func (s *server) stopError() error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.mu.stopErr
 }
 
 func (s *server) GetSession(id uint64) (IOSession, error) {
