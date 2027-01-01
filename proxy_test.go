@@ -1,11 +1,14 @@
 package goetty
 
 import (
+	"io"
+	"net"
 	"os"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 var (
@@ -61,4 +64,62 @@ func TestProxy(t *testing.T) {
 	v, err = c2.Read(ReadOptions{})
 	assert.NoError(t, err)
 	assert.Equal(t, "upstream2", v)
+}
+
+func proxyTCPPair(t *testing.T) (client, upstream *net.TCPConn) {
+	t.Helper()
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	defer listener.Close()
+
+	p := NewProxy("127.0.0.1:0", nil).(*proxy)
+	p.AddUpStream(listener.Addr().String(), time.Second)
+	require.NoError(t, p.Start())
+	t.Cleanup(func() { assert.NoError(t, p.Stop()) })
+
+	deadline := time.Now().Add(3 * time.Second)
+	addr := p.server.(*server).listeners[0].Addr()
+	c, err := net.DialTimeout("tcp4", addr.String(), time.Second)
+	require.NoError(t, err)
+	t.Cleanup(func() { c.Close() })
+	require.NoError(t, listener.SetDeadline(deadline))
+	upstream, err = listener.AcceptTCP()
+	require.NoError(t, err)
+	t.Cleanup(func() { upstream.Close() })
+	require.NoError(t, c.SetDeadline(deadline))
+	require.NoError(t, upstream.SetDeadline(deadline))
+	return c.(*net.TCPConn), upstream
+}
+
+func TestProxyHalfClose(t *testing.T) {
+	for _, first := range []string{"client", "upstream"} {
+		t.Run(first, func(t *testing.T) {
+			sender, receiver := proxyTCPPair(t)
+			if first == "upstream" {
+				sender, receiver = receiver, sender
+			}
+			_, err := sender.Write([]byte("request"))
+			require.NoError(t, err)
+			require.NoError(t, sender.CloseWrite())
+			request, err := io.ReadAll(receiver)
+			require.NoError(t, err)
+			require.Equal(t, "request", string(request))
+
+			// A peer can wait for EOF before sending its final response.
+			_, err = receiver.Write([]byte("response"))
+			require.NoError(t, err)
+			require.NoError(t, receiver.CloseWrite())
+			response, err := io.ReadAll(sender)
+			require.NoError(t, err)
+			require.Equal(t, "response", string(response))
+		})
+	}
+}
+
+func TestProxyClientReset(t *testing.T) {
+	client, upstream := proxyTCPPair(t)
+	require.NoError(t, client.SetLinger(0))
+	require.NoError(t, client.Close())
+	_, err := upstream.Read(make([]byte, 1))
+	require.ErrorIs(t, err, io.EOF)
 }

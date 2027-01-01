@@ -3,6 +3,7 @@ package goetty
 import (
 	"errors"
 	"io"
+	"net"
 	"sync"
 	"time"
 
@@ -95,25 +96,43 @@ func (p *proxy) handleSession(conn IOSession) error {
 	srcConn := conn.RawConn()
 	dstConn := upstreamConn.RawConn()
 
+	// Forward EOF without cutting off a final response in the other direction.
+	// On failure interrupt both reads and writes, leaving Close to the sessions.
+	var firstErr error
+	var once sync.Once
+	forward := func(dst, src net.Conn) {
+		err := copyAndCloseWrite(dst, src)
+		if err == nil {
+			return
+		}
+		once.Do(func() {
+			firstErr = err
+			now := time.Now()
+			_ = src.SetDeadline(now)
+			_ = dst.SetDeadline(now)
+		})
+	}
+
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		_, err := io.Copy(srcConn, dstConn)
-		if err != nil {
-			p.logger.Error("copy data from upstream to client failed",
-				zap.String("upstream", upstream.address),
-				zap.Error(err))
-		}
+		forward(srcConn, dstConn)
 	}()
-	_, err = io.Copy(dstConn, srcConn)
-	if err != nil {
-		p.logger.Error("copy data from client to upstream failed",
-			zap.String("upstream", upstream.address),
-			zap.Error(err))
-	}
+	forward(dstConn, srcConn)
 	wg.Wait()
-	return err
+	return firstErr
+}
+
+func copyAndCloseWrite(dst, src net.Conn) error {
+	if _, err := io.Copy(dst, src); err != nil {
+		return err
+	}
+	w, ok := dst.(interface{ CloseWrite() error })
+	if !ok {
+		return errors.New("proxy connection does not support CloseWrite")
+	}
+	return w.CloseWrite()
 }
 
 type upstream struct {
