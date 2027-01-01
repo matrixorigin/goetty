@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"syscall"
 	"time"
 
 	"go.uber.org/zap"
@@ -23,10 +24,12 @@ type Proxy interface {
 
 // NewProxy returns a simple tcp proxy
 func NewProxy(address string, logger *zap.Logger) Proxy {
-	return &proxy{
+	p := &proxy{
 		address: address,
 		logger:  adjustLogger(logger),
 	}
+	p.mu.active = make(map[net.Conn]struct{})
+	return p
 }
 
 type proxy struct {
@@ -70,9 +73,13 @@ func (p *proxy) Start() error {
 		cancel()
 		return err
 	}
-	p.mu.active = make(map[net.Conn]struct{})
+	if err := server.Start(); err != nil {
+		cancel()
+		_ = server.StopAndWait()
+		return err
+	}
 	p.server = server
-	return server.Start()
+	return nil
 }
 
 func (p *proxy) Stop() error {
@@ -190,7 +197,13 @@ func copyAndCloseWrite(dst, src net.Conn) error {
 	if !ok {
 		return errors.New("proxy connection does not support CloseWrite")
 	}
-	return w.CloseWrite()
+	// The peer may have closed before we could forward EOF. Let the
+	// reverse copy drain any remaining data in that case.
+	err := w.CloseWrite()
+	if errors.Is(err, syscall.ENOTCONN) || errors.Is(err, net.ErrClosed) {
+		return nil
+	}
+	return err
 }
 
 type upstream struct {

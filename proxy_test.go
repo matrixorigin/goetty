@@ -1,9 +1,12 @@
 package goetty
 
 import (
+	"bytes"
 	"io"
 	"net"
 	"os"
+	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -146,4 +149,61 @@ func TestProxyStopAfterHalfClose(t *testing.T) {
 	default:
 		t.Fatal("proxy stop returned before the session handler exited")
 	}
+}
+
+type closeWriteErrorConn struct {
+	net.Conn
+	err error
+}
+
+func (c closeWriteErrorConn) CloseWrite() error { return c.err }
+
+func TestProxyCloseWriteErrors(t *testing.T) {
+	src, peer := net.Pipe()
+	defer src.Close()
+	require.NoError(t, peer.Close()) // The copy sees a clean EOF.
+
+	dst := closeWriteErrorConn{Conn: peer}
+	dst.err = os.NewSyscallError("shutdown", syscall.ENOTCONN)
+	require.NoError(t, copyAndCloseWrite(dst, src))
+	dst.err = net.ErrClosed
+	require.NoError(t, copyAndCloseWrite(dst, src))
+	dst.err = syscall.ECONNRESET
+	require.ErrorIs(t, copyAndCloseWrite(dst, src), syscall.ECONNRESET)
+}
+
+func TestProxyDrainOnClose(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s")
+	listener, err := net.Listen("unix", path)
+	require.NoError(t, err)
+	defer listener.Close()
+
+	pair := func() (*net.UnixConn, net.Conn) {
+		t.Helper()
+		peer, err := net.DialTimeout("unix", path, time.Second)
+		require.NoError(t, err)
+		t.Cleanup(func() { peer.Close() })
+		conn, err := listener.Accept()
+		require.NoError(t, err)
+		t.Cleanup(func() { conn.Close() })
+		deadline := time.Now().Add(3 * time.Second)
+		require.NoError(t, peer.SetDeadline(deadline))
+		require.NoError(t, conn.SetDeadline(deadline))
+		return peer.(*net.UnixConn), conn
+	}
+	client, downstream := pair()
+	server, upstream := pair()
+
+	// Queue the response before either copy starts. Forwarding the client's
+	// EOF to the closed server must not discard the pending response.
+	response := bytes.Repeat([]byte("data"), 1024)
+	_, err = server.Write(response)
+	require.NoError(t, err)
+	require.NoError(t, server.Close())
+	require.NoError(t, client.CloseWrite())
+
+	require.NoError(t, relay(downstream, upstream))
+	got, err := io.ReadAll(client)
+	require.NoError(t, err)
+	require.Equal(t, response, got)
 }
