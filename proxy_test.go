@@ -66,7 +66,7 @@ func TestProxy(t *testing.T) {
 	assert.Equal(t, "upstream2", v)
 }
 
-func proxyTCPPair(t *testing.T) (client, upstream *net.TCPConn) {
+func proxyTCPPair(t *testing.T) (*proxy, *net.TCPConn, *net.TCPConn) {
 	t.Helper()
 	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	require.NoError(t, err)
@@ -83,18 +83,18 @@ func proxyTCPPair(t *testing.T) (client, upstream *net.TCPConn) {
 	require.NoError(t, err)
 	t.Cleanup(func() { c.Close() })
 	require.NoError(t, listener.SetDeadline(deadline))
-	upstream, err = listener.AcceptTCP()
+	upstream, err := listener.AcceptTCP()
 	require.NoError(t, err)
 	t.Cleanup(func() { upstream.Close() })
 	require.NoError(t, c.SetDeadline(deadline))
 	require.NoError(t, upstream.SetDeadline(deadline))
-	return c.(*net.TCPConn), upstream
+	return p, c.(*net.TCPConn), upstream
 }
 
 func TestProxyHalfClose(t *testing.T) {
 	for _, first := range []string{"client", "upstream"} {
 		t.Run(first, func(t *testing.T) {
-			sender, receiver := proxyTCPPair(t)
+			_, sender, receiver := proxyTCPPair(t)
 			if first == "upstream" {
 				sender, receiver = receiver, sender
 			}
@@ -117,9 +117,33 @@ func TestProxyHalfClose(t *testing.T) {
 }
 
 func TestProxyClientReset(t *testing.T) {
-	client, upstream := proxyTCPPair(t)
+	_, client, upstream := proxyTCPPair(t)
 	require.NoError(t, client.SetLinger(0))
 	require.NoError(t, client.Close())
 	_, err := upstream.Read(make([]byte, 1))
 	require.ErrorIs(t, err, io.EOF)
+}
+
+func TestProxyStopAfterHalfClose(t *testing.T) {
+	p, client, upstream := proxyTCPPair(t)
+	require.NoError(t, client.CloseWrite())
+	_, err := io.ReadAll(upstream)
+	require.NoError(t, err)
+
+	// Leave the upstream open and silent. Stop must join the reverse copy
+	// even though the client-to-upstream copy has already returned.
+	server := p.server.(*server)
+	done := make(chan error, 1)
+	go func() { done <- p.Stop() }()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("proxy stop blocked on a silent upstream")
+	}
+	select {
+	case <-server.mu.handlersDone:
+	default:
+		t.Fatal("proxy stop returned before the session handler exited")
+	}
 }

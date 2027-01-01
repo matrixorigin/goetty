@@ -157,6 +157,7 @@ type server struct {
 		sessionBucketSize uint64
 		aware             IOSessionAware
 		handleSessionFunc func(IOSession) error
+		onStop            func()
 		// doConnection waits the message from client until readTimeout expires.
 		readTimeout ReadOptions
 	}
@@ -267,6 +268,11 @@ func (s *server) Stop() error {
 	s.mu.stopDone = make(chan struct{})
 	s.mu.handlersDone = make(chan struct{})
 	s.mu.Unlock()
+
+	// A custom session handler may also be blocked on non-client I/O.
+	if s.options.onStop != nil {
+		s.options.onStop()
+	}
 
 	var errors []error
 	for _, listener := range s.listeners {
